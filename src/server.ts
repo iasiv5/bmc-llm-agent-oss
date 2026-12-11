@@ -405,9 +405,14 @@ export function createRequestHandler(deps: ServerDeps) {
             send("error", { error: m.errorMessage || `LLM ${m.stopReason || "error"}` });
           }
         } else if (ev.type === "tool_execution_start") {
-          send("tool", { tool: ev.toolName, args: ev.args });
+          send("tool", { toolCallId: ev.toolCallId, tool: ev.toolName, args: ev.args });
         } else if (ev.type === "tool_execution_end") {
-          send("tool_result", { tool: ev.toolName, isError: ev.isError, durationMs: ev.durationMs });
+          send("tool_result", {
+            toolCallId: ev.toolCallId,
+            tool: ev.toolName,
+            isError: Boolean(ev.isError),
+            durationMs: typeof ev.durationMs === "number" ? ev.durationMs : 0,
+          });
         }
       });
       busy = true;
