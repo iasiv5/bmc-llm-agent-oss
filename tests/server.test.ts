@@ -295,6 +295,45 @@ test("POST /chat forwards valid history, rejects non-array/null, filters system,
       assert.equal(ctx2.messages[1].role, "user");
       assert.ok(ctx2.messages.length <= 22);
       assert.ok(ctx2.messages.length >= 20);
+
+      // Single item > 8000 chars truncation + total > 32000 chars head-dropping
+      const longHistory = [
+        { role: "user", content: "A".repeat(9000) },
+        { role: "assistant", content: "B".repeat(9000) },
+        { role: "user", content: "C".repeat(9000) },
+        { role: "assistant", content: "D".repeat(9000) },
+        { role: "user", content: "E".repeat(9000) },
+      ];
+      const ok3 = await fetch(`${baseUrl}/chat`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "after-long", provider: "zai-coding-cn", history: longHistory }),
+      });
+      assert.equal(ok3.status, 200);
+      await ok3.text();
+      const ctx3 = seenContexts[2];
+      // Each item truncated to 8000 + "...[truncated]" (8014 chars), 5*8014=40070 > 32000 -> oldest dropped, first kept must be user
+      const hist3 = ctx3.messages.slice(1, -1);
+      assert.ok(hist3.length >= 1 && hist3.length <= 4);
+      assert.equal(hist3[0].role, "user");
+      assert.ok(String(hist3[0].content).endsWith("...[truncated]"));
+      const totalChars = hist3.reduce(
+        (sum: number, m: any) => sum + (typeof m.content === "string" ? m.content.length : m.content[0].text.length),
+        0,
+      );
+      assert.ok(totalChars <= 32000, `expected totalChars <= 32000, got ${totalChars}`);
+
+      // >512KB payload -> 413 on both /chat and /providers/:id
+      const bigBody = JSON.stringify({ message: "hi", history: [{ role: "user", content: "X".repeat(530 * 1024) }] });
+      const bigChat = await fetch(`${baseUrl}/chat`, { method: "POST", headers, body: bigBody });
+      assert.equal(bigChat.status, 413);
+
+      const bigProv = await fetch(`${baseUrl}/providers/deepseek`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ apiKey: "Y".repeat(530 * 1024) }),
+      });
+      assert.equal(bigProv.status, 413);
     },
     {
       streamFn: (model, context) => {

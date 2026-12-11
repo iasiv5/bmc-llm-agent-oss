@@ -302,6 +302,10 @@ export function createRequestHandler(deps: ServerDeps) {
         try {
           body = await readJsonBody(req);
         } catch (e: any) {
+          if (e instanceof PayloadTooLargeError) {
+            sendJson(413, { error: "payload too large" });
+            return;
+          }
           sendJson(400, { error: String(e?.message ?? "bad json") });
           return;
         }
