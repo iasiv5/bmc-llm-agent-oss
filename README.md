@@ -60,7 +60,7 @@ All endpoints except `GET /healthz` and `OPTIONS *` require either a valid OpenB
 | `GET /providers` | List all 10 official + 2 custom providers, auth status, and models |
 | `POST /providers/:id` | Save provider config (`{ apiKey, verify? }` for official; `{ baseUrl, model, apiKey?, verify? }` for custom) and run optional connectivity probe |
 | `DELETE /providers/:id` | Remove stored credential (and custom endpoint config for custom providers) |
-| `POST /chat` | Stream SSE agent response (`event: text \| tool \| tool_result \| done \| error`) for `{ message, provider?, model? }` |
+| `POST /chat` | Stream SSE agent response (`event: text \| tool \| tool_result \| error \| done`) for `{ message, provider?, model?, history? }` (`history` optional array of `{ role: "user" \| "assistant", content }`, capped at last 20 messages / 32KB; stateless on BMC) |
 
 ## Security Boundaries
 

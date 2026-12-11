@@ -1,8 +1,8 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import { readFileSync } from "node:fs";
-import { Agent } from "@earendil-works/pi-agent-core";
-import type { CredentialStore } from "@earendil-works/pi-ai";
+import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
+import type { CredentialStore, Model } from "@earendil-works/pi-ai";
 import type { AgentConfig } from "./config.js";
 import type { CustomProviderStore } from "./custom-provider-store.js";
 import { validateCustomProviderEntry } from "./custom-provider-store.js";
@@ -64,13 +64,43 @@ export function defaultVerifyBmcSession(token: string): Promise<boolean> {
   });
 }
 
+const MAX_JSON_BODY_BYTES = 512 * 1024;
+const MAX_HISTORY_MESSAGES = 20;
+const MAX_HISTORY_ITEM_CHARS = 8000;
+const MAX_HISTORY_TOTAL_CHARS = 32000;
+
+const EMPTY_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("payload too large");
+  }
+}
+
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let body = "";
-    req.on("data", (chunk) => {
+    let bytes = 0;
+    let aborted = false;
+    req.on("data", (chunk: Buffer | string) => {
+      if (aborted) return;
+      bytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      if (bytes > MAX_JSON_BODY_BYTES) {
+        aborted = true;
+        reject(new PayloadTooLargeError());
+        return;
+      }
       body += chunk;
     });
     req.on("end", () => {
+      if (aborted) return;
       if (!body.trim()) {
         resolve({});
         return;
@@ -86,7 +116,70 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
         reject(new Error("bad json"));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+/**
+ * 校验并归一化前端传入的多轮 history：
+ * 1) undefined → []；非数组（含 null）抛错；
+ * 2) 仅保留 role 为 user/assistant 且非空字符串条目（过滤 system/toolResult）；
+ * 3) 单条超 8000 字符截断；
+ * 4) 仅保留末尾最多 20 条；
+ * 5) 总计超 32000 字符从最早条目丢弃；
+ * 6) 剥离首部孤立 assistant，确保首条历史必为 user（兼容 Anthropic/严格端点）。
+ */
+export function sanitizeChatHistory(rawHistory: unknown, model: Model<any>): AgentMessage[] {
+  if (rawHistory === undefined) return [];
+  if (!Array.isArray(rawHistory)) {
+    throw new Error("history must be an array");
+  }
+
+  const cleaned: Array<{ role: "user" | "assistant"; content: string }> = [];
+  for (const item of rawHistory) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.role !== "user" && rec.role !== "assistant") continue;
+    if (typeof rec.content !== "string") continue;
+    const trimmed = rec.content.trim();
+    if (!trimmed) continue;
+    const content =
+      trimmed.length > MAX_HISTORY_ITEM_CHARS
+        ? `${trimmed.slice(0, MAX_HISTORY_ITEM_CHARS)}...[truncated]`
+        : trimmed;
+    cleaned.push({ role: rec.role, content });
+  }
+
+  const sliced = cleaned.slice(-MAX_HISTORY_MESSAGES);
+
+  let total = sliced.reduce((sum, m) => sum + m.content.length, 0);
+  while (sliced.length > 0 && total > MAX_HISTORY_TOTAL_CHARS) {
+    const removed = sliced.shift()!;
+    total -= removed.content.length;
+  }
+
+  while (sliced.length > 0 && sliced[0].role === "assistant") {
+    sliced.shift();
+  }
+
+  const baseTs = Date.now() - sliced.length * 1000;
+  return sliced.map((m, idx): AgentMessage => {
+    const timestamp = baseTs + idx * 1000;
+    if (m.role === "user") {
+      return { role: "user", content: m.content, timestamp };
+    }
+    return {
+      role: "assistant",
+      content: [{ type: "text", text: m.content }],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: EMPTY_USAGE,
+      stopReason: "stop",
+      timestamp,
+    };
   });
 }
 
@@ -117,14 +210,16 @@ export function createRequestHandler(deps: ServerDeps) {
 
   let busy = false;
 
-  function createAgent(providerName: string, modelOverride?: string): Agent {
+  function createAgent(providerName: string, modelOverride?: string, rawHistory?: unknown): Agent {
     const { models, model } = buildModel(config, providerName, credentials, customStore, modelOverride);
+    const historyMessages = sanitizeChatHistory(rawHistory, model);
     return new Agent({
       initialState: {
         systemPrompt: SYSTEM_PROMPT,
         model,
         thinkingLevel: "off",
         tools: bmcTools.map(toAgentTool),
+        messages: historyMessages,
       },
       streamFn: deps.streamFn ?? ((m, ctx, opts) => models.streamSimple(m, ctx, opts)),
     });
@@ -262,6 +357,10 @@ export function createRequestHandler(deps: ServerDeps) {
       try {
         body = await readJsonBody(req);
       } catch (e: any) {
+        if (e instanceof PayloadTooLargeError) {
+          sendJson(413, { error: "payload too large" });
+          return;
+        }
         sendJson(400, { error: String(e?.message ?? "bad json") });
         return;
       }
@@ -272,10 +371,14 @@ export function createRequestHandler(deps: ServerDeps) {
         sendJson(400, { error: "empty message" });
         return;
       }
+      if (body.history !== undefined && !Array.isArray(body.history)) {
+        sendJson(400, { error: "history must be an array" });
+        return;
+      }
 
       let agent: Agent;
       try {
-        agent = createAgent(providerName, modelId || undefined);
+        agent = createAgent(providerName, modelId || undefined, body.history);
       } catch (e: any) {
         sendJson(400, { error: String(e?.message ?? e) });
         return;
