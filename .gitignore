@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-test/
+*.local.json
+credentials*.json
+custom-providers*.json
+*.tar.xz
