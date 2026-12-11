@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AddressInfo } from "node:net";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { FileCredentialStore } from "../src/credential-file-store.js";
 import { CustomProviderStore } from "../src/custom-provider-store.js";
 import { createAgentServer } from "../src/server.js";
@@ -12,6 +13,7 @@ const AUTH_HEADER_TOKEN = "unit-test-bearer-val";
 
 async function withServer(
   fn: (baseUrl: string, paths: { credPath: string; customPath: string; probeCalls: string[] }) => Promise<void>,
+  extraDeps: { streamFn?: (model: any, context: any, options: any) => any } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "bmc-agent-srv-"));
   const credPath = join(dir, "sub", "credentials.json");
@@ -37,6 +39,7 @@ async function withServer(
       probeCalls.push(providerId);
       return { ok: true, latencyMs: 12 };
     },
+    ...extraDeps,
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -188,3 +191,43 @@ test("POST/DELETE /providers/:id handles official, custom, validation, and legac
       assert.equal(r.status, 404, `expected 404 for ${method} ${path}, got ${r.status}`);
     }
   }));
+
+test("POST /chat surfaces LLM stopReason=error (e.g. 429 rate limit) as SSE error event", () =>
+  withServer(
+    async (baseUrl) => {
+      const r = await fetch(`${baseUrl}/chat`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${AUTH_HEADER_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ message: "hi", provider: "zai-coding-cn" }),
+      });
+      assert.equal(r.status, 200);
+      const sse = await r.text();
+      assert.ok(sse.includes("event: error\n"), `expected SSE error event, got:\n${sse}`);
+      assert.ok(sse.includes("429 1308 rate limit"), `expected rate limit message in SSE, got:\n${sse}`);
+      assert.ok(sse.includes('event: done\ndata: {"ok":false}'), `expected done ok=false, got:\n${sse}`);
+    },
+    {
+      streamFn: (model) => {
+        const s = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const errMsg: any = {
+            role: "assistant",
+            stopReason: "error",
+            errorMessage: "429 1308 rate limit",
+            content: [],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            timestamp: Date.now(),
+          };
+          s.push({ type: "error", reason: "error", error: errMsg });
+          s.end();
+        });
+        return s;
+      },
+    },
+  ));

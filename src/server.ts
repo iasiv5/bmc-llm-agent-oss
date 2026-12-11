@@ -104,6 +104,7 @@ export interface ServerDeps {
   customStore: CustomProviderStore;
   verifyBmcSession?: (token: string) => Promise<boolean>;
   probeFn?: (providerId: string, modelOverride?: string) => Promise<ProbeResult>;
+  streamFn?: (model: any, context: any, options: any) => any;
 }
 
 export function createRequestHandler(deps: ServerDeps) {
@@ -125,7 +126,7 @@ export function createRequestHandler(deps: ServerDeps) {
         thinkingLevel: "off",
         tools: bmcTools.map(toAgentTool),
       },
-      streamFn: (m, ctx, opts) => models.streamSimple(m, ctx, opts),
+      streamFn: deps.streamFn ?? ((m, ctx, opts) => models.streamSimple(m, ctx, opts)),
     });
   }
 
@@ -285,10 +286,17 @@ export function createRequestHandler(deps: ServerDeps) {
       const send = (event: string, data: unknown) => {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
+      let hasError = false;
       const unsubscribe = agent.subscribe((ev: any) => {
         if (ev.type === "message_update") {
           const text = textOf(ev.message?.content);
           if (text) send("text", { content: text });
+        } else if (ev.type === "message_end") {
+          const m = ev.message;
+          if (m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted" || m.errorMessage)) {
+            hasError = true;
+            send("error", { error: m.errorMessage || `LLM ${m.stopReason || "error"}` });
+          }
         } else if (ev.type === "tool_execution_start") {
           send("tool", { tool: ev.toolName, args: ev.args });
         } else if (ev.type === "tool_execution_end") {
@@ -298,7 +306,13 @@ export function createRequestHandler(deps: ServerDeps) {
       busy = true;
       agent
         .prompt(message)
-        .then(() => send("done", { ok: true }))
+        .then(() => {
+          if (!hasError && agent.state?.errorMessage) {
+            hasError = true;
+            send("error", { error: agent.state.errorMessage });
+          }
+          send("done", { ok: !hasError });
+        })
         .catch((e: any) => send("error", { error: String(e?.message ?? e) }))
         .finally(() => {
           unsubscribe();
